@@ -214,6 +214,10 @@ fn real_cargo_build_refreshes_without_cleaning_or_rust_changes() {
         format!("{model}\nfn main() {{ println!(\"{{:?}}\", BUILD); }}"),
     )
     .unwrap();
+    // Seed the probe with CuePool's own lockfile, so `--offline` builds the
+    // versions already fetched. Resolving afresh broke when crates.io yanked
+    // the cached serde (a locked yanked version still resolves).
+    fs::copy(source.join("../../Cargo.lock"), repo.0.join("Cargo.lock")).unwrap();
     let cargo = || {
         let output = Command::new(env!("CARGO"))
             .args(["run", "--quiet", "--offline", "-p", "identity-probe"])
