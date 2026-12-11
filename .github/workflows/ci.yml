@@ -119,8 +119,40 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  # A new advisory changes `cargo audit`'s answer with no change here, so a
+  # pull request is only held to it when it changes Cargo.lock; the weekly
+  # advisories.yml reports the rest as an issue. Pushes to main and release
+  # runs (workflow_call) always audit.
   audit:
-    name: Security audit
+    name: Advisories (lockfile changes)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 0
+      - name: Did Cargo.lock change?
+        id: lock
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "origin/${{ github.base_ref }}"...HEAD -- Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.lock unchanged: nothing to audit"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
+        if: steps.lock.outputs.changed == 'true'
+        with:
+          tool: cargo-audit
+      - if: steps.lock.outputs.changed == 'true'
+        run: cargo audit
+
+  # Every crate compiled in, every feature on, carries a licence deny.toml
+  # allows. A new licence is a decision: add it there with the reason.
+  licences:
+    name: Licences
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,8 +160,8 @@ jobs:
           ref: ${{ inputs.source_ref || github.sha }}
       - uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
         with:
-          tool: cargo-audit
-      - run: cargo audit
+          tool: cargo-deny
+      - run: cargo deny check licenses
 
   release-policy:
     name: Release policy

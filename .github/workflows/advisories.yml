@@ -1,0 +1,44 @@
+name: Advisories
+
+# Weekly RustSec check of Cargo.lock. A report, not a gate: it opens (or
+# comments on) one issue when there are advisories. Pull requests are held to
+# `cargo audit` only when they change Cargo.lock (ci.yml).
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
+        with:
+          tool: cargo-audit
+      - name: Audit
+        id: audit
+        run: |
+          set +e
+          cargo audit > audit.txt 2>&1
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          cat audit.txt
+      - name: Open or update the advisories issue
+        if: steps.audit.outputs.status != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Security advisories in Cargo.lock"
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          { printf 'The weekly `cargo audit` found advisories ([run](%s)). Update the crate, or ignore the advisory in `.cargo/audit.toml` with a reason and a re-check date.\n\n```\n' "$run"; tail -c 60000 audit.txt; printf '\n```\n'; } > body.md
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi

@@ -64,6 +64,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+Required checks on `main`: CuePool (Linux), CuePool (Windows), Licences (`cargo deny check licenses`), and Advisories (`cargo audit`, when `Cargo.lock` changes). Fill in the pull request template, including the escape note for a bug fix, and don't weaken a check to make a change pass. Changes to unsafe/FFI, GPU or video interop, outputs (audio routing, DMX, MIDI, OSC), or show-file migrations get an adversarial review (a separate reviewer briefed to break it) before merging.
+
 Headless tests cover show logic and decoder timing. They do not prove presentation cadence, vsync behavior, audio-device routing, protocols, lighting hardware, or projector output. Changes at those boundaries still need an attended binary or rig smoke test.
 
 ## Build identity and releases
