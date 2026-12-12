@@ -117,6 +117,22 @@ audio-device routing, external protocols, lighting hardware, and projector
 output still need an attended app or rig check. State which platforms you
 tested and which remain untested.
 
+`main` only takes a pull request whose required checks are green: CuePool
+(Linux), CuePool (Windows), Licences, and Advisories. Licences runs
+`cargo deny check licenses` against `deny.toml`; a new licence is a decision,
+so add it there with the reason. Advisories runs `cargo audit` only when a pull
+request changes `Cargo.lock`; the weekly `advisories.yml` opens an issue for
+anything new instead of blocking unrelated work. Don't weaken a check to make a
+change pass.
+
+A bug fix brings a test that fails without it. If there's no seam to test it
+at, say why and open an issue for one. The pull request template asks for a
+short escape note: what escaped, why the tests missed it, and what covers it
+now. Changes to unsafe or FFI code, GPU or video interop, outputs (audio
+routing, DMX, MIDI, OSC), or show-file migrations get an adversarial review
+before merging: a second reviewer tries to break the change and posts the
+verdict on the pull request.
+
 Use a Conventional Commit PR title that describes the final change. See the
 [release conventions](docs/releases.md#contributor-conventions) for change
 types, product versions, and changelog guidance. Local builds identify their
