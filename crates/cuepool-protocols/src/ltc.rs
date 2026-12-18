@@ -8,10 +8,9 @@
 //! transition intervals (half-cell pairs are 1 bits, full cells are 0 bits)
 //! with libltc's envelope-hysteresis front end and adaptive cell period.
 //!
-//! ponytail: reverse-playback decoding (reverse sync word 0xBFFE) is not
-//! implemented — chase never shuttles backwards. Upgrade path: detect the
-//! reverse sync word and re-read the buffered frame in reverse bit order,
-//! as libltc's `parse_ltc` does.
+//! LTC played backwards is read as libltc's `parse_ltc` reads it: the
+//! reversed sync word (0xBFFC) arrives first, so a frame completes at the
+//! next one's sync and its data bits are read back in reverse order.
 
 use crate::midi::mtc::{MtcFrameRate, SmpteTime};
 
@@ -21,6 +20,15 @@ pub const FRAME_BITS: usize = 80;
 /// 16-bit sync word 0x3FFD, transmitted MSB-first in bits 64–79 so the
 /// decoder's shift register equals this value when a frame completes.
 const SYNC_WORD: u16 = 0x3FFD;
+/// The sync word played backwards: bits 79–64, arriving before the data.
+const SYNC_WORD_REVERSE: u16 = 0xBFFC;
+
+/// A decoded frame, and whether the source was running backwards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LtcFrame {
+    pub time: SmpteTime,
+    pub reverse: bool,
+}
 
 /// Exact fps for clock math — `MtcFrameRate::fps` rounds 30000/1001 to
 /// 29.97, which would accumulate ~0.1 s/hour of sample-clock error.
@@ -332,7 +340,7 @@ impl LtcDecoder {
     }
 
     /// Feed mono samples; returns any frames that completed.
-    pub fn feed(&mut self, samples: &[f32]) -> Vec<SmpteTime> {
+    pub fn feed(&mut self, samples: &[f32]) -> Vec<LtcFrame> {
         let mut out = Vec::new();
         for &sample in samples {
             let s = sample as f64;
@@ -358,7 +366,7 @@ impl LtcDecoder {
     /// Intervals are half a bit cell (a mid-cell transition of a 1 bit) or a
     /// full cell (a 0 bit); the ¾-cell limit separates them, and the measured
     /// interval adapts the cell period for speed/sample-rate drift.
-    fn on_transition(&mut self, out: &mut Vec<SmpteTime>) {
+    fn on_transition(&mut self, out: &mut Vec<LtcFrame>) {
         let cnt = self.count as f64;
         if cnt > self.period * 4.0 {
             // Long silence — drop any partial frame and pairing; the sync
@@ -388,7 +396,7 @@ impl LtcDecoder {
         self.limit = self.period * 0.75;
     }
 
-    fn push_bit(&mut self, bit: u8, out: &mut Vec<SmpteTime>) {
+    fn push_bit(&mut self, bit: u8, out: &mut Vec<LtcFrame>) {
         if self.bit_count == 0 {
             self.bits = [0; FRAME_BITS / 8];
         }
@@ -409,24 +417,43 @@ impl LtcDecoder {
             self.bits[self.bit_count >> 3] |= 1 << (self.bit_count & 7);
         }
         self.bit_count += 1;
-        if self.sync_shift == SYNC_WORD {
+        // Forwards the sync word ends a frame; backwards it starts one, so
+        // the frame it completes is the previous one, read back to front.
+        let reverse = self.sync_shift == SYNC_WORD_REVERSE;
+        if self.sync_shift == SYNC_WORD || reverse {
             if self.bit_count == FRAME_BITS
-                && let Some(tc) = self.assemble()
+                && let Some(time) = self.assemble(reverse)
             {
-                out.push(tc);
+                out.push(LtcFrame { time, reverse });
             }
             self.bit_count = 0;
         }
     }
 
-    fn assemble(&self) -> Option<SmpteTime> {
-        let b = &self.bits;
+    fn assemble(&self, reverse: bool) -> Option<SmpteTime> {
+        let b = &if reverse {
+            unreverse(&self.bits)
+        } else {
+            self.bits
+        };
         let frames = get_bits(b, 0, 4) + 10 * get_bits(b, 8, 2);
         let seconds = get_bits(b, 16, 4) + 10 * get_bits(b, 24, 3);
         let minutes = get_bits(b, 32, 4) + 10 * get_bits(b, 40, 3);
         let hours = get_bits(b, 48, 4) + 10 * get_bits(b, 56, 2);
-        // Reject garbage that happened to land on the sync word.
-        if frames >= 30 || seconds >= 60 || minutes >= 60 || hours >= 24 {
+        // Reject garbage that happened to land on the sync word: a units
+        // digit past 9 or a field past its range.
+        let units = [
+            get_bits(b, 0, 4),
+            get_bits(b, 16, 4),
+            get_bits(b, 32, 4),
+            get_bits(b, 48, 4),
+        ];
+        if units.iter().any(|&unit| unit > 9)
+            || frames >= 30
+            || seconds >= 60
+            || minutes >= 60
+            || hours >= 24
+        {
             return None;
         }
         let drop_frame = get_bits(b, 10, 1) != 0;
@@ -443,6 +470,15 @@ impl LtcDecoder {
         } else {
             MtcFrameRate::Fps30
         };
+        // A frame number the rate has no place for is garbage too.
+        let labels = match frame_rate {
+            MtcFrameRate::Fps24 => 24,
+            MtcFrameRate::Fps25 => 25,
+            MtcFrameRate::Fps2997Drop | MtcFrameRate::Fps30 => 30,
+        };
+        if frames >= labels {
+            return None;
+        }
         Some(SmpteTime {
             hours,
             minutes,
@@ -451,6 +487,18 @@ impl LtcDecoder {
             frame_rate,
         })
     }
+}
+
+/// The data bits (0–63) of a frame received backwards, in wire order.
+fn unreverse(bits: &[u8; FRAME_BITS / 8]) -> [u8; FRAME_BITS / 8] {
+    let mut out = [0; FRAME_BITS / 8];
+    for bit in 0..64 {
+        let from = 63 - bit;
+        if (bits[from >> 3] >> (from & 7)) & 1 != 0 {
+            out[bit >> 3] |= 1 << (bit & 7);
+        }
+    }
+    out
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────
@@ -491,7 +539,10 @@ mod tests {
     fn decode_chunked(dec: &mut LtcDecoder, samples: &[f32]) -> Vec<SmpteTime> {
         let mut out = Vec::new();
         for chunk in samples.chunks(511) {
-            out.extend(dec.feed(chunk));
+            out.extend(dec.feed(chunk).into_iter().map(|frame| {
+                assert!(!frame.reverse);
+                frame.time
+            }));
         }
         out
     }
@@ -518,6 +569,42 @@ mod tests {
             decoded.len()
         );
         assert_eq!(decoded, &expected[offset..offset + decoded.len()]);
+    }
+
+    #[test]
+    fn decodes_ltc_played_backwards() {
+        let start = tc(1, 0, 0, 0, MtcFrameRate::Fps25);
+        let mut samples = signal(start, 12, 48_000, |s| s);
+        samples.reverse();
+        let mut dec = LtcDecoder::new(48_000);
+        let mut frames = Vec::new();
+        for chunk in samples.chunks(511) {
+            frames.extend(dec.feed(chunk));
+        }
+        assert!(frames.len() >= 9, "decoded {} frames", frames.len());
+        assert!(frames.iter().all(|frame| frame.reverse));
+        // Falling one frame at a time.
+        for pair in frames.windows(2) {
+            assert_eq!(frame_index(&pair[0].time), frame_index(&pair[1].time) + 1);
+        }
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.time.hours == 1 && frame.time.seconds == 0)
+        );
+    }
+
+    #[test]
+    fn rejects_frame_numbers_the_rate_cannot_have() {
+        let mut enc = LtcEncoder::new(48_000, MtcFrameRate::Fps25);
+        let mut samples = Vec::new();
+        for frames in [20, 21, 27, 22, 23, 24] {
+            // 27 has valid digits but no place at 25 fps.
+            enc.encode_frame(&tc(1, 0, 0, frames, MtcFrameRate::Fps25), &mut samples);
+        }
+        let decoded = decode_chunked(&mut LtcDecoder::new(48_000), &samples);
+        assert!(decoded.iter().all(|t| t.frames < 25), "{decoded:?}");
+        assert!(decoded.iter().any(|t| t.frames == 22));
     }
 
     #[test]
@@ -693,7 +780,11 @@ mod tests {
                 assert!(!generator.encode_up_to(tick as f64 * 0.02, &mut audio));
             }
             let mut dec = LtcDecoder::new(48000);
-            let decoded = dec.feed(&audio);
+            let decoded: Vec<_> = dec
+                .feed(&audio)
+                .into_iter()
+                .map(|frame| frame.time)
+                .collect();
             assert!(decoded.len() >= 45, "{} frames at {rate:?}", decoded.len());
             // First label is at the 1-hour offset; labels increment by one.
             let first = frame_index(&decoded[0]);
@@ -716,7 +807,11 @@ mod tests {
         audio.clear();
         generator.encode_up_to(2.0, &mut audio);
         let mut dec = LtcDecoder::new(48000);
-        let decoded = dec.feed(&audio);
+        let decoded: Vec<_> = dec
+            .feed(&audio)
+            .into_iter()
+            .map(|frame| frame.time)
+            .collect();
         assert!(!decoded.is_empty());
         let first = frame_index(&decoded[0]);
         let one_hour_one_sec = frame_index(&tc(1, 0, 1, 0, MtcFrameRate::Fps25));
