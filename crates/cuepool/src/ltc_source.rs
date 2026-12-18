@@ -3,7 +3,10 @@
 //!
 //! Dropout behavior matches MTC: `playing` clears after 500 ms without a
 //! decoded frame, and the follow logic then snaps to the last position and
-//! freezes there (see `drive_mtc_follow` in main.rs).
+//! freezes there (see `drive_mtc_follow` in main.rs). A source running
+//! backwards is published the same way, as an MTC full-frame locate is:
+//! the position follows it with `playing` clear, so nothing extrapolates
+//! forwards while it shuttles back.
 
 use cuepool_audio::InputCapture;
 use cuepool_core::TimecodeFrameRate;
@@ -32,22 +35,31 @@ fn next_frame(tc: &SmpteTime) -> SmpteTime {
     frame_label(frame_index(tc) + 1, tc.frame_rate)
 }
 
+/// The frame after `tc` in the source's direction.
+fn step(tc: &SmpteTime, reverse: bool) -> SmpteTime {
+    if reverse {
+        frame_label(frame_index(tc).saturating_sub(1), tc.frame_rate)
+    } else {
+        next_frame(tc)
+    }
+}
+
 /// How many frames the decoder may lose before a resumed sequence counts as a
 /// relocate rather than a dropout. Three covers the bursts a marginal signal
 /// produces; a real locate lands far outside this window.
 const MAX_LOST_FRAMES: u8 = 3;
 
-/// True when `tc` continues the sequence from `expected`, allowing up to
-/// [`MAX_LOST_FRAMES`] frames the decoder failed to produce. Backwards or
-/// distant values are not continuations — those are relocates, and go through
-/// the two-strike confirmation instead.
-fn continues_sequence(expected: &SmpteTime, tc: &SmpteTime) -> bool {
+/// True when `tc` continues the sequence from `expected` in the direction
+/// `reverse` gives, allowing up to [`MAX_LOST_FRAMES`] frames the decoder
+/// failed to produce. Values the other way or distant are not continuations
+/// — those are relocates, and go through the two-strike confirmation instead.
+fn continues_sequence(expected: &SmpteTime, tc: &SmpteTime, reverse: bool) -> bool {
     let mut probe = *expected;
     for _ in 0..=MAX_LOST_FRAMES {
         if probe == *tc {
             return true;
         }
-        probe = next_frame(&probe);
+        probe = step(&probe, reverse);
     }
     false
 }
@@ -66,8 +78,9 @@ pub struct LtcReceiver {
     decoder: Option<LtcDecoder>,
     state: TimecodeState,
     last_frame_at: Option<Instant>,
-    /// Expected next frame after a locked sequence (glitch rejection).
-    expected: Option<SmpteTime>,
+    /// Expected next frame after a locked sequence (glitch rejection), and
+    /// whether the sequence runs backwards.
+    expected: Option<(SmpteTime, bool)>,
     /// Consecutive frames that broke the expected sequence.
     mismatches: u8,
     last_connect_attempt: Instant,
@@ -120,9 +133,9 @@ impl LtcReceiver {
     /// next *good* frame after every loss, freezing the published position
     /// for three frame periods (~100 ms at 30 fps) — past the follow's 40 ms
     /// deadband, so every isolated dropout would nudge the playback rate.
-    fn accept_frame(&mut self, tc: SmpteTime) {
-        if let Some(expected) = self.expected
-            && !continues_sequence(&expected, &tc)
+    fn accept_frame(&mut self, tc: SmpteTime, reverse: bool) {
+        if let Some((expected, was_reverse)) = self.expected
+            && !(was_reverse == reverse && continues_sequence(&expected, &tc, reverse))
         {
             self.mismatches += 1;
             if self.mismatches < 2 {
@@ -131,9 +144,9 @@ impl LtcReceiver {
             log::debug!("[LTC] Jump to {tc}");
         }
         self.mismatches = 0;
-        self.expected = Some(next_frame(&tc));
+        self.expected = Some((step(&tc, reverse), reverse));
         self.state.running = true;
-        self.state.playing = true;
+        self.state.playing = !reverse;
         self.state.position = tc;
         self.last_frame_at = Some(Instant::now());
     }
@@ -147,8 +160,8 @@ impl TimecodeSource for LtcReceiver {
         }
         if let (Some(capture), Some(decoder)) = (&self.capture, &mut self.decoder) {
             capture.drain_into(&mut self.scratch);
-            for tc in decoder.feed(&self.scratch) {
-                self.accept_frame(tc);
+            for frame in decoder.feed(&self.scratch) {
+                self.accept_frame(frame.time, frame.reverse);
             }
             self.scratch.clear();
         }
@@ -238,40 +251,65 @@ mod tests {
     fn lost_frames_do_not_stall_the_published_position() {
         let mut rx = test_receiver();
         for frames in 10..=12 {
-            rx.accept_frame(tc(frames, MtcFrameRate::Fps25));
+            rx.accept_frame(tc(frames, MtcFrameRate::Fps25), false);
         }
         assert_eq!(rx.clone_state().position.frames, 12);
 
         // The decoder loses 13; 14 arrives and must publish immediately.
-        rx.accept_frame(tc(14, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(14, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 14, "lost frame stalled");
         // A burst of losses inside the window still continues the sequence.
-        rx.accept_frame(tc(17, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(17, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 17, "burst stalled");
         // Beyond the window it is a relocate, so it needs confirming.
-        rx.accept_frame(tc(2, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(2, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 17, "unconfirmed relocate");
-        rx.accept_frame(tc(3, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(3, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 3, "confirmed relocate");
+    }
+
+    /// A source running backwards is a locate, as an MTC full-frame locate
+    /// is: the position follows it, but nothing extrapolates forwards.
+    #[test]
+    fn a_backwards_run_is_published_as_a_locate() {
+        let mut rx = test_receiver();
+        for frames in [10, 11, 12] {
+            rx.accept_frame(tc(frames, MtcFrameRate::Fps25), false);
+        }
+        assert!(rx.state.playing);
+        // Shuttling back: the first backwards frame breaks the run, the
+        // second confirms the new direction.
+        rx.accept_frame(tc(11, MtcFrameRate::Fps25), true);
+        assert_eq!(rx.state.position.frames, 12);
+        rx.accept_frame(tc(10, MtcFrameRate::Fps25), true);
+        assert_eq!(rx.state.position.frames, 10);
+        assert!(rx.state.running && !rx.state.playing);
+        // It carries on falling, a lost frame and all; a forward glitch is dropped.
+        rx.accept_frame(tc(8, MtcFrameRate::Fps25), true);
+        assert_eq!(rx.state.position.frames, 8);
+        rx.accept_frame(tc(20, MtcFrameRate::Fps25), false);
+        assert_eq!(rx.state.position.frames, 8);
+        rx.accept_frame(tc(7, MtcFrameRate::Fps25), true);
+        assert_eq!(rx.state.position.frames, 7);
     }
 
     #[test]
     fn accept_frame_drops_single_glitches_but_adopts_jumps() {
         let mut rx = test_receiver();
-        rx.accept_frame(tc(10, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(10, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 10);
         // In-sequence frame publishes.
-        rx.accept_frame(tc(11, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(11, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 11);
         // A one-frame glitch is dropped...
-        rx.accept_frame(tc(20, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(20, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 11);
         // ...and the sequence recovers.
-        rx.accept_frame(tc(12, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(12, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 12);
         // Two consecutive mismatches = a genuine locate — adopted.
-        rx.accept_frame(tc(0, MtcFrameRate::Fps25));
-        rx.accept_frame(tc(1, MtcFrameRate::Fps25));
+        rx.accept_frame(tc(0, MtcFrameRate::Fps25), false);
+        rx.accept_frame(tc(1, MtcFrameRate::Fps25), false);
         assert_eq!(rx.clone_state().position.frames, 1);
     }
 }
