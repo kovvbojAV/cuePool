@@ -1687,6 +1687,26 @@ fn convert_frame(
     Some(VideoFrame::new(dst_width, dst_height, data, pts))
 }
 
+/// FFmpeg's own VP8/VP9 decoders, and the hardware ones, ignore a WebM's
+/// alpha channel (a side stream, tagged `alpha_mode`); libvpx decodes it, as
+/// `yuva420p`, which reaches the renderer as RGBA. `None` for opaque streams,
+/// and when this FFmpeg has no libvpx (the video plays opaque, as before).
+fn alpha_decoder(stream: &format::stream::Stream) -> Option<ffmpeg_next::Codec> {
+    let name = match stream.parameters().id() {
+        codec::Id::VP9 => "libvpx-vp9",
+        codec::Id::VP8 => "libvpx",
+        _ => return None,
+    };
+    if stream.metadata().get("alpha_mode") != Some("1") {
+        return None;
+    }
+    let codec = codec::decoder::find_by_name(name);
+    if codec.is_none() {
+        log::warn!("Video decode: no {name} in this FFmpeg; the alpha channel is dropped");
+    }
+    codec
+}
+
 /// What to do after handling one freshly decoded frame.
 enum Decoded {
     Frame(VideoFrame),
@@ -1807,6 +1827,10 @@ impl FfmpegVideoSource {
             .ok_or_else(|| anyhow::anyhow!("no video stream found"))?;
         let stream_index = input.index();
         let time_base = f64::from(input.time_base());
+        let alpha = alpha_decoder(&input);
+        if alpha.is_some() && hw.is_some() {
+            anyhow::bail!("VP8/VP9 alpha decodes in software (libvpx)");
+        }
 
         let mut context = codec::Context::from_parameters(input.parameters())?;
         // Frame-parallel decoding (count 0 = auto / one per core). Single-threaded
@@ -1869,7 +1893,10 @@ impl FfmpegVideoSource {
             None
         };
 
-        let mut decoder = decoder.video()?;
+        let mut decoder = match alpha {
+            Some(codec) => decoder.open_as(codec)?.video()?,
+            None => decoder.video()?,
+        };
         decoder.set_parameters(input.parameters())?;
 
         let width = decoder.width();
@@ -2906,5 +2933,90 @@ mod tests {
         assert!(gpu_format_class(Pixel::RGB24).is_none());
         assert!(gpu_format_class(Pixel::BGRA).is_none());
         assert!(gpu_format_class(Pixel::YUV420P16LE).is_none());
+    }
+
+    /// A 16×16, two-frame VP9 WebM with alpha, written by FFmpeg's libvpx
+    /// encoder: the left half transparent red, the right half opaque red.
+    fn write_vp9_alpha(path: &std::path::Path) -> Result<(), ffmpeg_next::Error> {
+        use ffmpeg_next::{Dictionary, Packet, Rational, encoder};
+        let codec =
+            encoder::find_by_name("libvpx-vp9").ok_or(ffmpeg_next::Error::EncoderNotFound)?;
+        let mut output = format::output(path)?;
+        let mut stream = output.add_stream(codec)?;
+        let mut video = codec::context::Context::new_with_codec(codec)
+            .encoder()
+            .video()?;
+        let rate = Rational::new(1, 30);
+        video.set_width(16);
+        video.set_height(16);
+        // The muxer marks the track `alpha_mode` for a YUVA encoder.
+        video.set_format(format::Pixel::YUVA420P);
+        video.set_time_base(rate);
+        let mut options = Dictionary::new();
+        options.set("lossless", "1");
+        let mut video = video.open_with(options)?;
+        stream.set_parameters(&video);
+        stream.set_time_base(rate);
+        output.write_header()?;
+        let stream_rate = output.stream(0).expect("the stream just added").time_base();
+        let mut frame = frame::Video::new(format::Pixel::YUVA420P, 16, 16);
+        // BT.601 limited-range red.
+        for (plane, value) in [(0, 81), (1, 90), (2, 240)] {
+            frame.data_mut(plane).fill(value);
+        }
+        let stride = frame.stride(3);
+        for row in frame.data_mut(3).chunks_mut(stride) {
+            row[..8].fill(0);
+            row[8..16].fill(255);
+        }
+        let drain = |video: &mut encoder::Video, output: &mut format::context::Output| {
+            let mut packet = Packet::empty();
+            while video.receive_packet(&mut packet).is_ok() {
+                packet.set_stream(0);
+                packet.rescale_ts(rate, stream_rate);
+                packet.write_interleaved(output)?;
+            }
+            Ok::<_, ffmpeg_next::Error>(())
+        };
+        for pts in 0..2 {
+            frame.set_pts(Some(pts));
+            video.send_frame(&frame)?;
+            drain(&mut video, &mut output)?;
+        }
+        video.send_eof()?;
+        drain(&mut video, &mut output)?;
+        output.write_trailer()
+    }
+
+    /// FFmpeg's own VP9 decoder drops a WebM's alpha (a side stream), and the
+    /// hardware decoders do too; libvpx keeps it.
+    #[test]
+    fn vp9_alpha_webm_keeps_its_alpha() {
+        if ffmpeg_next::init().is_err() || codec::decoder::find_by_name("libvpx-vp9").is_none() {
+            eprintln!("skipped: this FFmpeg has no libvpx");
+            return;
+        }
+        let id = NEXT_MEDIA_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cuepool-vp9-alpha-test-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alpha.webm");
+        write_vp9_alpha(&path).unwrap();
+        let mut source = VideoSource::open(path.to_str().unwrap()).unwrap();
+        let frame = source.read_frame().unwrap();
+        drop(source);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let FramePixels::Rgba(data) = &frame.pixels else {
+            panic!(
+                "alpha needs RGBA, got {:?}",
+                std::mem::discriminant(&frame.pixels)
+            );
+        };
+        let pixel = |x: usize| &data[x * 4..x * 4 + 4];
+        assert!(pixel(0)[3] < 8, "left: {:?}", pixel(0));
+        assert!(pixel(15)[3] > 247, "right: {:?}", pixel(15));
+        assert!(pixel(15)[0] > 240, "right: {:?}", pixel(15));
     }
 }
